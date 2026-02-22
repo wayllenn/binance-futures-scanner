@@ -5,13 +5,21 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const API_BASE = "https://fapi.binance.com";
 
-app.get("/", (_req, res) => {
-  res.json({
-    ok: true,
-    service: "binance-futures-scanner",
-    ts: Date.now()
-  });
-});
+/* =========================================================
+   CONFIG
+========================================================= */
+
+const CONFIG = {
+  minQuoteVolume: 8_000_000,
+  maxSymbols: 80,            // REDUZIDO para evitar ban
+  concurrency: 5,            // menor paralelismo
+  klines: { interval: "5m", limit: 25 },
+  oi: { period: "5m", limit: 25 }
+};
+
+/* =========================================================
+   HELPERS
+========================================================= */
 
 async function fetchJson(url) {
   const res = await fetch(url);
@@ -32,18 +40,17 @@ function pct(from, to) {
   return ((to - from) / Math.abs(from)) * 100;
 }
 
-// Limita concorrência para evitar rate limit
 async function mapLimit(items, limit, fn) {
   const results = [];
   let index = 0;
 
   const workers = new Array(limit).fill(0).map(async () => {
     while (index < items.length) {
-      const currentIndex = index++;
+      const current = index++;
       try {
-        results[currentIndex] = await fn(items[currentIndex]);
+        results[current] = await fn(items[current]);
       } catch {
-        results[currentIndex] = null;
+        results[current] = null;
       }
     }
   });
@@ -52,17 +59,108 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-app.get("/scan", async (_req, res) => {
-  const config = {
-    minQuoteVolume: 8_000_000,
-    maxSymbols: 150,
-    concurrency: 8,
-    klines: { interval: "5m", limit: 25 },
-    oi: { period: "5m", limit: 25 }
-  };
+/* =========================================================
+   HEALTHCHECK
+========================================================= */
 
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "binance-futures-scanner",
+    ts: Date.now()
+  });
+});
+
+/* =========================================================
+   SAFE OI BATCH ENDPOINT (ANTI-BAN)
+========================================================= */
+
+const OI_CACHE_TTL_MS = 60_000; // 60 segundos
+const oiCache = new Map();      // symbol -> { ts, data }
+
+app.get("/oi", async (req, res) => {
   try {
-    // 1️⃣ Pega todos os contratos
+    const symbolsParam = String(req.query.symbols || "").trim();
+    if (!symbolsParam) {
+      return res.status(400).json({
+        ok: false,
+        error: "Use /oi?symbols=SNXUSDT,AGLDUSDT,...",
+        ts: Date.now()
+      });
+    }
+
+    const symbols = symbolsParam
+      .split(",")
+      .map(s => s.trim().toUpperCase())
+      .filter(s => /^[A-Z0-9]+USDT$/.test(s))
+      .slice(0, 40); // HARD LIMIT
+
+    const now = Date.now();
+
+    async function getOi(symbol) {
+      const cached = oiCache.get(symbol);
+      if (cached && (now - cached.ts) < OI_CACHE_TTL_MS) {
+        return cached.data;
+      }
+
+      const url =
+        `${API_BASE}/futures/data/openInterestHist?symbol=${encodeURIComponent(symbol)}` +
+        `&period=${CONFIG.oi.period}&limit=${CONFIG.oi.limit}`;
+
+      const oiResp = await fetchJson(url);
+
+      if (!Array.isArray(oiResp) || oiResp.length < 2) return null;
+
+      const getOiVal = (e) =>
+        safeNum(
+          e?.sumOpenInterestValue ??
+          e?.sumOpenInterest ??
+          e?.openInterest,
+          null
+        );
+
+      const first = getOiVal(oiResp[0]);
+      const last = getOiVal(oiResp[oiResp.length - 1]);
+      if (first == null || last == null) return null;
+
+      const oiChg = pct(first, last);
+
+      const data = {
+        symbol,
+        oiFirst: first,
+        oiLast: last,
+        oiChg: Number(oiChg.toFixed(4)),
+        ts: now
+      };
+
+      oiCache.set(symbol, { ts: now, data });
+      return data;
+    }
+
+    const results = await mapLimit(symbols, 3, getOi);
+
+    res.json({
+      ok: true,
+      ts: now,
+      count: symbols.length,
+      results: results.filter(Boolean)
+    });
+
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err.message,
+      ts: Date.now()
+    });
+  }
+});
+
+/* =========================================================
+   LIMITED SCAN (USE ONLY FOR DEBUG)
+========================================================= */
+
+app.get("/scan", async (_req, res) => {
+  try {
     const exchangeInfo = await fetchJson(`${API_BASE}/fapi/v1/exchangeInfo`);
     const symbolsAll = Array.isArray(exchangeInfo.symbols)
       ? exchangeInfo.symbols
@@ -76,48 +174,32 @@ app.get("/scan", async (_req, res) => {
       )
       .map(s => s.symbol);
 
-    // 2️⃣ Pega ticker 24h de uma vez
     const tickers = await fetchJson(`${API_BASE}/fapi/v1/ticker/24hr`);
     const tickerMap = new Map();
-    if (Array.isArray(tickers)) {
-      for (const t of tickers) {
-        tickerMap.set(t.symbol, t);
-      }
-    }
+    for (const t of tickers) tickerMap.set(t.symbol, t);
 
     const candidates = perpUsdt
-      .filter(sym => {
-        const t = tickerMap.get(sym);
-        const quoteVol = safeNum(t?.quoteVolume);
-        return quoteVol >= config.minQuoteVolume;
-      })
-      .slice(0, config.maxSymbols);
+      .filter(sym => safeNum(tickerMap.get(sym)?.quoteVolume) >= CONFIG.minQuoteVolume)
+      .slice(0, CONFIG.maxSymbols);
 
     const analyzed = candidates.length;
 
     const results = await mapLimit(
       candidates,
-      config.concurrency,
+      CONFIG.concurrency,
       async (symbol) => {
         const t = tickerMap.get(symbol);
-        const volume24h = safeNum(t?.quoteVolume);
 
         const klinesUrl =
           `${API_BASE}/fapi/v1/klines?symbol=${symbol}` +
-          `&interval=${config.klines.interval}` +
-          `&limit=${config.klines.limit}`;
-
-        const oiUrl =
-          `${API_BASE}/futures/data/openInterestHist?symbol=${symbol}` +
-          `&period=${config.oi.period}` +
-          `&limit=${config.oi.limit}`;
+          `&interval=${CONFIG.klines.interval}` +
+          `&limit=${CONFIG.klines.limit}`;
 
         const premiumUrl =
           `${API_BASE}/fapi/v1/premiumIndex?symbol=${symbol}`;
 
-        const [klinesResp, oiResp, premiumResp] = await Promise.all([
+        const [klinesResp, premiumResp] = await Promise.all([
           fetchJson(klinesUrl),
-          fetchJson(oiUrl),
           fetchJson(premiumUrl)
         ]);
 
@@ -125,69 +207,27 @@ app.get("/scan", async (_req, res) => {
           return null;
 
         const firstClose = safeNum(klinesResp[0][4]);
-        const lastClose =
-          safeNum(klinesResp[klinesResp.length - 1][4]);
+        const lastClose = safeNum(klinesResp[klinesResp.length - 1][4]);
         const priceChg = pct(firstClose, lastClose);
 
-        if (!Array.isArray(oiResp) || oiResp.length < 2)
-          return null;
-
-        const getOiVal = (e) =>
-          safeNum(
-            e?.sumOpenInterestValue ??
-            e?.sumOpenInterest ??
-            e?.openInterest,
-            null
-          );
-
-        const oiFirst = getOiVal(oiResp[0]);
-        const oiLast = getOiVal(oiResp[oiResp.length - 1]);
-
-        if (oiFirst == null || oiLast == null)
-          return null;
-
-        const oiChg = pct(oiFirst, oiLast);
-
-        const fundingDecimal =
-          safeNum(premiumResp?.lastFundingRate, 0);
-
+        const fundingDecimal = safeNum(premiumResp?.lastFundingRate, 0);
         const fundingPct = fundingDecimal * 100;
-
-        const price =
-          safeNum(t?.lastPrice, lastClose);
 
         const alerts = [];
 
-        if (oiChg >= 6 && Math.abs(priceChg) <= 1.2) {
-          alerts.push(
-            "OI increase >= 6% AND price flat <= 1.2%"
-          );
-        }
-
-        if (fundingPct >= 0.10) {
-          alerts.push("Funding >= +0.10%");
-        }
-
-        if (fundingPct <= -0.10) {
+        if (fundingPct <= -0.10)
           alerts.push("Funding <= -0.10%");
-        }
 
-        if (priceChg < -2 && oiChg < -2) {
-          alerts.push(
-            "Price drop > 2% AND OI drop > 2%"
-          );
-        }
+        if (fundingPct >= 0.10)
+          alerts.push("Funding >= +0.10%");
 
         if (!alerts.length) return null;
 
         return {
           symbol,
-          price,
           priceChg: Number(priceChg.toFixed(4)),
-          oiChg: Number(oiChg.toFixed(4)),
-          fundingDecimal: Number(fundingDecimal.toFixed(6)),
-          fundingPct: Number(fundingPct.toFixed(5)),
-          volume24h,
+          fundingPct: Number(fundingPct.toFixed(4)),
+          volume24h: safeNum(t?.quoteVolume),
           alerts
         };
       }
@@ -195,23 +235,14 @@ app.get("/scan", async (_req, res) => {
 
     const flagged = results.filter(Boolean);
 
-    flagged.sort((a, b) => {
-      if (b.alerts.length !== a.alerts.length)
-        return b.alerts.length - a.alerts.length;
-      return Math.abs(b.fundingPct) -
-             Math.abs(a.fundingPct);
-    });
-
     res.json({
       ts: Date.now(),
       analyzed,
       flaggedCount: flagged.length,
-      flagged,
-      config
+      flagged
     });
 
   } catch (err) {
-    console.error("Scan error:", err);
     res.status(500).json({
       ok: false,
       error: err.message,
@@ -220,8 +251,8 @@ app.get("/scan", async (_req, res) => {
   }
 });
 
+/* ========================================================= */
+
 app.listen(PORT, () => {
-  console.log(
-    `binance-futures-scanner listening on port ${PORT}`
-  );
+  console.log(`binance-futures-scanner listening on port ${PORT}`);
 });
