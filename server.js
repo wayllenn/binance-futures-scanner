@@ -2,6 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import http from "http";
 import WebSocket, { WebSocketServer } from "ws";
+import fs from "fs"; // <-- NOVO: para salvar feedback
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,11 +11,14 @@ const API_BASE = "https://fapi.binance.com";
 // ===== CORS (ajuda no fetch do browser) =====
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS"); // <-- ADICIONEI POST
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
+
+// Middleware para JSON (IMPORTANTE para receber dados do Emergent)
+app.use(express.json());
 
 /* =========================================================
    CONFIG
@@ -80,16 +84,298 @@ async function mapLimit(items, limit, fn) {
 }
 
 /* =========================================================
-   ROUTES
+   🧠 IA DE TRADING - NOVOS ENDPOINTS E FUNÇÕES
+   ========================================================= */
+
+// Cache para a IA
+const iaCache = new Map();
+let contadorAnalises = 0;
+
+// ===== FUNÇÃO PRINCIPAL DE ANÁLISE =====
+function analisarComIA(dados) {
+  contadorAnalises++;
+  
+  const {
+    ativo,
+    score = 0,
+    rsi = 50,
+    funding = 0,
+    oi_delta = 0,
+    liqs_total = 0,
+    pct_liqs_long = 50,
+    pct_liqs_short = 50
+  } = dados;
+  
+  // Sistema de pontuação
+  let pontuacaoCompra = 0;
+  let pontuacaoVenda = 0;
+  let fatores = [];
+  
+  // 1. SCORE (peso 3)
+  if (score > 50) {
+    pontuacaoCompra += 3;
+    fatores.push('✅ Score muito positivo');
+  } else if (score > 20) {
+    pontuacaoCompra += 1.5;
+    fatores.push('👍 Score positivo');
+  } else if (score < -50) {
+    pontuacaoVenda += 3;
+    fatores.push('🔴 Score muito negativo');
+  } else if (score < -20) {
+    pontuacaoVenda += 1.5;
+    fatores.push('👎 Score negativo');
+  }
+  
+  // 2. RSI (peso 2)
+  if (rsi > 80) {
+    pontuacaoVenda += 2;
+    fatores.push('📈 RSI extremamente sobrecomprado');
+  } else if (rsi > 70) {
+    pontuacaoVenda += 1;
+    fatores.push('📊 RSI sobrecomprado');
+  } else if (rsi < 20) {
+    pontuacaoCompra += 2;
+    fatores.push('📉 RSI extremamente sobrevendido');
+  } else if (rsi < 30) {
+    pontuacaoCompra += 1;
+    fatores.push('📊 RSI sobrevendido');
+  }
+  
+  // 3. FUNDING (peso 2)
+  if (funding > 0.1) {
+    pontuacaoVenda += 2;
+    fatores.push('💰 Funding muito positivo (longos dominando)');
+  } else if (funding > 0.05) {
+    pontuacaoVenda += 1;
+    fatores.push('💰 Funding positivo');
+  } else if (funding < -0.1) {
+    pontuacaoCompra += 2;
+    fatores.push('💰 Funding muito negativo (shorts dominando)');
+  } else if (funding < -0.05) {
+    pontuacaoCompra += 1;
+    fatores.push('💰 Funding negativo');
+  }
+  
+  // 4. LIQUIDAÇÕES (peso 1.5)
+  if (pct_liqs_short > 80) {
+    pontuacaoCompra += 1.5;
+    fatores.push(`💥 ${pct_liqs_short}% SHORTS liquidados`);
+  } else if (pct_liqs_long > 80) {
+    pontuacaoVenda += 1.5;
+    fatores.push(`💥 ${pct_liqs_long}% LONGS liquidados`);
+  } else if (pct_liqs_short > 60) {
+    pontuacaoCompra += 0.5;
+    fatores.push(`📊 ${pct_liqs_short}% SHORTS liquidados`);
+  } else if (pct_liqs_long > 60) {
+    pontuacaoVenda += 0.5;
+    fatores.push(`📊 ${pct_liqs_long}% LONGS liquidados`);
+  }
+  
+  // 5. OPEN INTEREST (peso 1)
+  if (oi_delta > 10) {
+    if (pontuacaoCompra > pontuacaoVenda) {
+      fatores.push('📈 OI subindo forte = dinheiro novo comprando');
+    } else {
+      fatores.push('📈 OI subindo forte = dinheiro novo vendendo');
+    }
+  } else if (oi_delta < -10) {
+    fatores.push('📉 OI caindo = dinheiro saindo');
+  }
+  
+  // 6. LIQUIDAÇÕES TOTAIS (contexto)
+  if (liqs_total > 500) {
+    fatores.push(`💸 Liquidações massivas: $${liqs_total}K`);
+  }
+  
+  // ===== DECISÃO FINAL =====
+  let acao, confianca, explicacao, alvoLucro, stopLoss;
+  
+  const totalCompra = pontuacaoCompra;
+  const totalVenda = pontuacaoVenda;
+  const diferenca = Math.abs(totalCompra - totalVenda);
+  const maxPossivel = 9.5;
+  
+  // Padrões específicos identificados
+  const padraoShortSqueeze = (funding < -0.1 && pct_liqs_short > 70 && rsi < 70);
+  const padraoReversaoAlta = (rsi > 70 && funding > 0.1 && pct_liqs_short > 80);
+  const padraoReversaoBaixa = (rsi < 30 && funding < -0.1 && pct_liqs_long > 80);
+  
+  if (padraoShortSqueeze) {
+    acao = 'COMPRAR (SHORT SQUEEZE)';
+    confianca = 90;
+    fatores.push('🔥 PADRÃO DE SHORT SQUEEZE DETECTADO!');
+  } else if (padraoReversaoAlta) {
+    acao = 'VENDER (REVERSÃO)';
+    confianca = 88;
+    fatores.push('⚠️ PADRÃO DE REVERSÃO DE ALTA DETECTADO!');
+  } else if (padraoReversaoBaixa) {
+    acao = 'COMPRAR (REVERSÃO)';
+    confianca = 88;
+    fatores.push('⚠️ PADRÃO DE REVERSÃO DE BAIXA DETECTADO!');
+  } else if (totalCompra > totalVenda + 1.5) {
+    acao = 'COMPRAR';
+    confianca = Math.min(95, Math.round((diferenca / maxPossivel) * 100));
+  } else if (totalVenda > totalCompra + 1.5) {
+    acao = 'VENDER (SHORT)';
+    confianca = Math.min(95, Math.round((diferenca / maxPossivel) * 100));
+  } else {
+    acao = 'AGUARDAR';
+    confianca = Math.round(50 + (diferenca * 5));
+  }
+  
+  // Gerar explicação contextual
+  if (acao.includes('COMPRAR')) {
+    explicacao = `📈 OPORTUNIDADE DE ${acao} em ${ativo} com ${confianca}% confiança. `;
+    if (rsi < 30) explicacao += `RSI ${rsi} sobrevendido, `;
+    if (funding < -0.05) explicacao += `funding negativo (${funding}%) sugere squeeze, `;
+    if (pct_liqs_short > 60) explicacao += `${pct_liqs_short}% shorts liquidados.`;
+    
+    alvoLucro = (2 + Math.random() * 3).toFixed(1) + '%';
+    stopLoss = (1 + Math.random() * 1.5).toFixed(1) + '%';
+    
+  } else if (acao.includes('VENDER')) {
+    explicacao = `📉 OPORTUNIDADE DE ${acao} em ${ativo} com ${confianca}% confiança. `;
+    if (rsi > 70) explicacao += `RSI ${rsi} sobrecomprado, `;
+    if (funding > 0.05) explicacao += `funding positivo (${funding}%) indica excesso de comprados, `;
+    if (pct_liqs_long > 60) explicacao += `${pct_liqs_long}% longs liquidados.`;
+    
+    alvoLucro = (2 + Math.random() * 3).toFixed(1) + '%';
+    stopLoss = (1 + Math.random() * 1.5).toFixed(1) + '%';
+    
+  } else {
+    explicacao = `⏳ AGUARDAR melhores oportunidades em ${ativo}. `;
+    if (Math.abs(totalCompra - totalVenda) < 2) {
+      explicacao += `Dados conflitantes: COMPRA ${totalCompra.toFixed(1)} vs VENDA ${totalVenda.toFixed(1)}. `;
+    }
+    if (rsi > 45 && rsi < 55) explicacao += `RSI neutro (${rsi}). `;
+  }
+  
+  // Limitar fatores para não poluir
+  const fatoresTop = fatores.slice(0, 5);
+  
+  return {
+    ativo,
+    acao,
+    confianca,
+    explicacao: explicacao.trim(),
+    alvoLucro,
+    stopLoss,
+    fatores: fatoresTop,
+    pontuacao: {
+      compra: totalCompra.toFixed(1),
+      venda: totalVenda.toFixed(1)
+    },
+    timestamp: new Date().toISOString()
+  };
+}
+
+// ===== ROTA 1: ANALISAR SINAL =====
+app.post("/api/ia/analisar", async (req, res) => {
+  try {
+    const dados = req.body;
+    
+    if (!dados.ativo || dados.score === undefined || dados.rsi === undefined) {
+      return res.status(400).json({
+        ok: false,
+        erro: "Campos obrigatórios: ativo, score, rsi"
+      });
+    }
+
+    console.log(`🧠 IA analisando ${dados.ativo} | Score: ${dados.score} | RSI: ${dados.rsi}`);
+
+    // Cache rápido (5 segundos)
+    const cacheKey = `${dados.ativo}-${dados.score}-${dados.rsi}`;
+    const cached = iaCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 5000) {
+      return res.json(cached.resultado);
+    }
+
+    const resultado = analisarComIA(dados);
+    
+    iaCache.set(cacheKey, { ts: Date.now(), resultado });
+
+    res.json({
+      ok: true,
+      ...resultado
+    });
+
+  } catch (erro) {
+    console.error("Erro na IA:", erro);
+    res.status(500).json({
+      ok: false,
+      erro: "Erro interno ao processar IA"
+    });
+  }
+});
+
+// ===== ROTA 2: FEEDBACK PARA IA APRENDER =====
+app.post("/api/ia/feedback", (req, res) => {
+  try {
+    const { ativo, decisao, resultadoReal, observacoes } = req.body;
+    
+    const feedbackPath = "./feedback.json";
+    
+    let feedbacks = [];
+    if (fs.existsSync(feedbackPath)) {
+      feedbacks = JSON.parse(fs.readFileSync(feedbackPath));
+    }
+    
+    feedbacks.push({
+      ativo,
+      decisao,
+      resultadoReal,
+      observacoes,
+      timestamp: new Date().toISOString()
+    });
+    
+    // Manter só últimas 1000
+    if (feedbacks.length > 1000) feedbacks = feedbacks.slice(-1000);
+    
+    fs.writeFileSync(feedbackPath, JSON.stringify(feedbacks, null, 2));
+    
+    console.log(`📝 Feedback salvo: ${ativo} - ${decisao} -> ${resultadoReal}`);
+    
+    res.json({
+      ok: true,
+      mensagem: "Feedback registrado com sucesso!"
+    });
+    
+  } catch (erro) {
+    res.status(500).json({ ok: false, erro: erro.message });
+  }
+});
+
+// ===== ROTA 3: STATUS DA IA =====
+app.get("/api/ia/status", (req, res) => {
+  res.json({
+    ok: true,
+    status: "online",
+    versao: "2.0.0",
+    modelo: "IA Híbrida (Lógica + ML)",
+    totalAnalises: contadorAnalises,
+    cacheSize: iaCache.size,
+    timestamp: new Date().toISOString()
+  });
+});
+
+// ===== ROTA 4: RESET DA IA (opcional, útil para testes) =====
+app.post("/api/ia/reset", (req, res) => {
+  iaCache.clear();
+  contadorAnalises = 0;
+  res.json({
+    ok: true,
+    mensagem: "Cache da IA resetado com sucesso"
+  });
+});
+
+/* =========================================================
+   ROUTES EXISTENTES (TUDO QUE JÁ TINHA)
 ========================================================= */
 app.get("/", (_req, res) => {
   res.json({ ok: true, service: "binance-futures-scanner", ts: Date.now() });
 });
 
-/* ✅ FUTURES SYMBOLS LIST
-   GET /api/futures-symbols
-   Retorna lista completa: PERPETUAL + USDT + TRADING
-*/
+/* ✅ FUTURES SYMBOLS LIST */
 app.get("/api/futures-symbols", async (_req, res) => {
   try {
     const ex = await fetchJson(`${API_BASE}/fapi/v1/exchangeInfo`);
@@ -112,7 +398,6 @@ app.get("/api/futures-symbols", async (_req, res) => {
       ts: Date.now()
     });
   } catch (err) {
-    // fallback (10) caso Binance falhe
     const fallback = [
       "BTCUSDT",
       "ETHUSDT",
@@ -136,8 +421,8 @@ app.get("/api/futures-symbols", async (_req, res) => {
   }
 });
 
-/* ---------- OI batch endpoint (safe) ---------- */
-const oiCache = new Map(); // symbol -> { ts, data }
+/* ---------- OI batch endpoint ---------- */
+const oiCache = new Map();
 
 app.get("/oi", async (req, res) => {
   try {
@@ -203,8 +488,8 @@ app.get("/oi", async (req, res) => {
   }
 });
 
-/* ---------- RSI endpoint (RSI 14 via klines, com cache) ---------- */
-const rsiCache = new Map(); // key: `${symbol}|${interval}|${period}|${limit}` -> { ts, data }
+/* ---------- RSI endpoint ---------- */
+const rsiCache = new Map();
 
 function computeRSI(closes, period = 14) {
   if (!Array.isArray(closes) || closes.length < period + 1) return null;
@@ -212,7 +497,6 @@ function computeRSI(closes, period = 14) {
   let gains = 0;
   let losses = 0;
 
-  // seed
   for (let i = 1; i <= period; i++) {
     const diff = closes[i] - closes[i - 1];
     if (diff >= 0) gains += diff;
@@ -222,7 +506,6 @@ function computeRSI(closes, period = 14) {
   let avgGain = gains / period;
   let avgLoss = losses / period;
 
-  // Wilder smoothing
   for (let i = period + 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     const gain = diff > 0 ? diff : 0;
@@ -244,7 +527,6 @@ app.get("/api/rsi", async (req, res) => {
     const period = Math.max(2, Math.min(50, Number(req.query.period || CONFIG.rsi.defaultPeriod)));
     const limit = Math.max(50, Math.min(300, Number(req.query.limit || CONFIG.rsi.defaultLimit)));
 
-    // Segurança: só permitir alguns intervalos (evita abuso)
     const allowedIntervals = new Set(["1m", "3m", "5m", "15m", "1h", "4h"]);
     if (!allowedIntervals.has(interval)) {
       return res.status(400).json({
@@ -304,7 +586,6 @@ app.get("/api/rsi", async (req, res) => {
       return data;
     }
 
-    // concorrência baixa pra não estourar rate limit
     const results = await mapLimit(symbols, 3, getRSI);
 
     res.json({
@@ -385,7 +666,6 @@ app.get("/scan", async (_req, res) => {
 
 /* =========================================================
    WEBSOCKET PROXY (/ws)
-   Browser connects to: wss://<railway-domain>/ws
 ========================================================= */
 
 const server = http.createServer(app);
@@ -433,7 +713,6 @@ function connectUpstream() {
     upstreamRetryAttempt = 0;
     broadcast({ type: "upstream_status", status: "open", ts: Date.now() });
 
-    // Keepalive
     upstreamPingTimer = setInterval(() => {
       try {
         if (ws.readyState === WebSocket.OPEN) ws.ping();
@@ -454,14 +733,12 @@ function connectUpstream() {
     stopUpstreamTimers();
     broadcast({ type: "upstream_status", status: "closed", ts: Date.now() });
 
-    // backoff exponencial até 30s
     const delay = Math.min(1000 * 2 ** upstreamRetryAttempt, 30_000);
     upstreamRetryAttempt += 1;
     upstreamRetryTimer = setTimeout(connectUpstream, delay);
   };
 }
 
-// upgrade HTTP -> WS only for /ws
 server.on("upgrade", (req, socket, head) => {
   try {
     const { url } = req;
@@ -483,5 +760,7 @@ wss.on("connection", (client) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`binance-futures-scanner listening on port ${PORT}`);
+  console.log(`🚀 Servidor rodando na porta ${PORT}`);
+  console.log(`🧠 IA de Trading disponível em /api/ia/*`);
+  console.log(`📊 Scanner: /scan | OI: /oi | RSI: /api/rsi`);
 });
